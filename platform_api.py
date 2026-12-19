@@ -99,7 +99,7 @@ def _read_csv(name: str) -> pd.DataFrame:
 
 
 def _records(frame: pd.DataFrame) -> list[dict]:
-    return frame.where(pd.notna(frame), None).to_dict(orient="records")
+    return frame.astype(object).where(pd.notna(frame), None).to_dict(orient="records")
 
 
 def _as_int(value, default=0) -> int:
