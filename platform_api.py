@@ -45,23 +45,43 @@ app = FastAPI(
     description="Local prototype API for class anomaly screening, score review, and student TCI.",
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-_state_lock = threading.Lock()
+_state_cond = threading.Condition()
+_active_readers = 0
 _active_dir = DEFAULT_DATA_DIR
 _active_upload_dir: Optional[Path] = None
 
 
+def _snapshot_active_dir() -> Path:
+    with _state_cond:
+        global _active_readers
+        _active_readers += 1
+        return _active_dir
+
+
+def _release_active_dir() -> None:
+    with _state_cond:
+        global _active_readers
+        _active_readers -= 1
+        if _active_readers == 0:
+            _state_cond.notify_all()
+
+
 def _read_csv(name: str) -> pd.DataFrame:
-    path = _active_dir / name
-    if not path.exists():
-        raise HTTPException(status_code=503, detail=f"Kết quả {name} chưa có. Hãy chạy pipeline trước.")
+    active_dir = _snapshot_active_dir()
     try:
-        return pd.read_csv(path)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Không đọc được {name}: {exc}") from exc
+        path = active_dir / name
+        if not path.exists():
+            raise HTTPException(status_code=503, detail=f"Kết quả {name} chưa có. Hãy chạy pipeline trước.")
+        try:
+            return pd.read_csv(path)
+        except Exception:
+            raise HTTPException(status_code=500, detail="Không đọc được dữ liệu kết quả.")
+    finally:
+        _release_active_dir()
 
 
 def _records(frame: pd.DataFrame) -> list[dict]:
-    return json.loads(frame.to_json(orient="records", force_ascii=False))
+    return frame.where(pd.notna(frame), None).to_dict(orient="records")
 
 
 def _as_int(value, default=0) -> int:
@@ -78,6 +98,15 @@ def health():
     return {"status": "ok", "active_data": "uploaded" if _active_dir != DEFAULT_DATA_DIR else "bundled"}
 
 
+def _histogram(values: pd.Series, bins: int = 8, upper: float = 4.0) -> list[int]:
+    counts = [0] * bins
+    for value in pd.to_numeric(values, errors="coerce").dropna():
+        number = float(value)
+        index = min(bins - 1, max(0, int(number / upper * bins)))
+        counts[index] += 1
+    return counts
+
+
 @app.get("/api/summary")
 def summary():
     classes = _read_csv(CLASS_FILE)
@@ -90,9 +119,9 @@ def summary():
     rmse_rows = model_metrics[model_metrics["chi_tieu"].str.startswith("RMSE_", na=False)] if len(model_metrics) else model_metrics
     model = next((str(row["chi_tieu"]).replace("RMSE_", "", 1) for _, row in rmse_rows.iterrows() if "duoc_chon=True" in str(row["ghi_chu"])), "Chưa có")
     distribution = {
-        "gpa_before": students["GPA_goc"].dropna().round(3).tolist() if "GPA_goc" in students else [],
-        "gpa_after": students["Normalized_GPA"].dropna().round(3).tolist() if "Normalized_GPA" in students else [],
-        "tci": students["TCI"].dropna().round(3).tolist() if "TCI" in students else [],
+        "gpa_bins": _histogram(students["GPA_goc"]) if "GPA_goc" in students else [0] * 8,
+        "normalized_gpa_bins": _histogram(students["Normalized_GPA"]) if "Normalized_GPA" in students else [0] * 8,
+        "tci_bins": _histogram(students["TCI"]) if "TCI" in students else [0] * 8,
         "levels": {str(key): _as_int(value) for key, value in levels.items()},
     }
     label_counts = classes.get("Nhan_bat_thuong", pd.Series(dtype=str)).value_counts().to_dict()
@@ -183,8 +212,8 @@ def analyze(file: UploadFile = File(...)):
         raise HTTPException(status_code=413, detail="File vượt giới hạn 50 MB.")
     try:
         header = pd.read_csv(io.BytesIO(payload), nrows=0)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"CSV không đọc được: {exc}") from exc
+    except Exception:
+        raise HTTPException(status_code=400, detail="CSV không đọc được. Kiểm tra định dạng tệp.")
     missing = sorted(EXPECTED_COLUMNS - set(header.columns))
     if missing:
         raise HTTPException(status_code=422, detail={"missing_columns": missing})
@@ -206,19 +235,23 @@ def analyze(file: UploadFile = File(...)):
             timeout=900,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         shutil.rmtree(work_dir, ignore_errors=True)
-        raise HTTPException(status_code=504, detail="Pipeline vượt thời gian cho phép 15 phút.") from exc
+        raise HTTPException(status_code=504, detail="Pipeline vượt thời gian cho phép 15 phút.")
     if completed.returncode != 0:
         shutil.rmtree(work_dir, ignore_errors=True)
-        detail = (completed.stderr or completed.stdout)[-5000:]
-        raise HTTPException(status_code=422, detail=f"Không xử lý được dữ liệu: {detail}")
+        raise HTTPException(status_code=422, detail="Không xử lý được dữ liệu. Kiểm tra cấu trúc và giá trị trong CSV.")
 
-    with _state_lock:
+    with _state_cond:
+        global _active_readers
+        waited = 0.0
+        while _active_readers > 0 and waited < 30:
+            _state_cond.wait(timeout=0.2)
+            waited += 0.2
         old_upload_dir = _active_upload_dir
         _active_dir = output_path
         _active_upload_dir = work_dir
-    if old_upload_dir:
+    if old_upload_dir and old_upload_dir != work_dir:
         shutil.rmtree(old_upload_dir, ignore_errors=True)
     return {
         "status": "analyzed",
@@ -228,7 +261,6 @@ def analyze(file: UploadFile = File(...)):
             "classes": "/api/classes",
             "students": "/api/students",
         },
-        "logs": completed.stdout[-3000:],
     }
 
 

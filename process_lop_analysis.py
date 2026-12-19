@@ -36,6 +36,7 @@ def clean_data(path: Path):
     df = pd.read_csv(path)
     source_columns = df.columns.tolist()
     original_rows = len(df)
+    original_missing = {col: int(df[col].isna().sum()) for col in source_columns}
 
     string_columns = [col for col in df.columns if str(df[col].dtype) in {"object", "str", "string"}]
     for col in string_columns:
@@ -130,8 +131,8 @@ def clean_data(path: Path):
     df["chenh_thi_kttx_tb"] = df["Thi"] - df["KTTX (TB)"]
 
     report_rows = []
-    for col in pd.read_csv(path, nrows=0).columns:
-        source = pd.read_csv(path, usecols=[col])[col]
+    for col in source_columns:
+        missing_count = original_missing.get(col, 0)
         if col in SCORE_COLUMNS:
             action = "Điểm ngoài [0,10] chuyển thành thiếu; không tự điền giá trị."
             if col == "KTTX2":
@@ -142,8 +143,8 @@ def clean_data(path: Path):
             action = "Giữ nguyên; feature tổng hợp bỏ qua giá trị thiếu."
         report_rows.append({
             "cot": col,
-            "so_gia_tri_thieu_goc": int(source.isna().sum()),
-            "ty_le_thieu_goc_pct": round(float(source.isna().mean() * 100), 3),
+            "so_gia_tri_thieu_goc": missing_count,
+            "ty_le_thieu_goc_pct": round(missing_count / max(original_rows, 1) * 100, 3),
             "xu_ly": action,
         })
 
@@ -311,37 +312,28 @@ def main():
     prediction_dataset = make_prediction_dataset(clean)
     print(f"Built prediction dataset: {len(prediction_dataset)}", flush=True)
     class_quality = report.attrs["class_quality"]
-    quality_columns = [
-        "Năm học", "Học kỳ", "loai_lop", "Mã môn", "Mã lớp học phần",
-        "ty_le_thieu_diem_lop_pct", "ty_le_thieu_diem_hp_goc_pct", "so_dong_goc_lop",
-        "nhom_mon", "so_tin_chi", "co_cau_trong_so", "si_so_ghi_nhan",
-    ]
-    class_base = class_quality[quality_columns]
-    course_features = class_base.merge(
-        course_features.drop(columns=["nhom_mon", "so_tin_chi", "co_cau_trong_so"]),
+    course_features = class_quality.merge(
+        course_features.drop(columns=["nhom_mon", "so_tin_chi", "co_cau_trong_so", "so_sinh_vien"], errors="ignore"),
         on=["Năm học", "Học kỳ", "loai_lop", "Mã môn", "Mã lớp học phần"],
         how="left",
         validate="one_to_one",
     )
     course_features["so_sinh_vien"] = course_features["so_dong_goc_lop"]
-    course_features["so_sinh_vien_co_diem_thi"] = course_features["so_sinh_vien_co_diem_thi"].fillna(0).astype(int)
-    course_features["so_sinh_vien_co_diem_hp"] = course_features["so_sinh_vien_co_diem_hp"].fillna(0).astype(int)
+    course_features["so_sinh_vien_co_diem_thi"] = pd.to_numeric(course_features["so_sinh_vien_co_diem_thi"], errors="coerce").fillna(0).astype(int)
+    course_features["so_sinh_vien_co_diem_hp"] = pd.to_numeric(course_features["so_sinh_vien_co_diem_hp"], errors="coerce").fillna(0).astype(int)
+    for column in ("so_sinh_vien_co_venh", "chenh_thi_kttx_tb"):
+        if column not in course_features.columns:
+            course_features[column] = np.nan
     class_anomalies = make_class_anomaly_features(course_features, prediction_dataset, class_quality)
     print(f"Scored anomalous classes: {len(class_anomalies)}", flush=True)
     adjusted_scores, model_validation, selected_model = make_adjusted_scores(
-        clean, prediction_dataset, class_anomalies
+        prediction_dataset, class_anomalies
     )
     print(f"Adjusted scores with {selected_model or 'no available'} model", flush=True)
-    student_features, _ = make_student_tci(adjusted_scores)
+    student_features = make_student_tci(adjusted_scores)[0]
     print(f"Computed TCI for {student_features['TCI'].notna().sum()} students", flush=True)
     student_meta = report.attrs["student_meta"]
-    student_features = student_meta.merge(
-        student_features,
-        left_on="Mã SV",
-        right_on="Mã SV",
-        how="left",
-        validate="one_to_one",
-    )
+    student_features = student_meta.merge(student_features, on="Mã SV", how="left", validate="one_to_one")
     student_features["Khóa SV"] = student_features["Khóa SV"].combine_first(student_features["khoa_sv"])
     student_features["Khoa của SV"] = student_features["Khoa của SV"].combine_first(student_features["khoa_faculty"])
     student_features = student_features.drop(columns=["khoa_sv", "khoa_faculty"])

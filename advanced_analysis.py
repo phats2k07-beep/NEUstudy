@@ -137,8 +137,6 @@ def make_class_anomaly_features(course_features, prediction_dataset, class_quali
     eligible = eligible_for_scoring & result["du_mat_bang_so_sanh"]
     result["Isolation_Forest_nghi_van"] = False
     if int(eligible.sum()) >= 10:
-        from sklearn.ensemble import IsolationForest
-
         values = result.loc[eligible, model_columns].replace([np.inf, -np.inf], np.nan)
         imputer = SimpleImputer(strategy="median", keep_empty_features=True)
         transformed = imputer.fit_transform(values)
@@ -188,7 +186,7 @@ def _make_regression_pipeline(model_name, numeric_columns, categorical_columns):
     return Pipeline([("preprocess", preprocessing), ("model", estimator)])
 
 
-def make_adjusted_scores(clean, prediction_dataset, class_anomalies):
+def make_adjusted_scores(prediction_dataset, class_anomalies):
     """Normalize flagged classes, evaluate temporal models, and review intervals."""
     class_status = class_anomalies[CLASS_KEYS + ["nghi_van", "Anomaly_Score"]]
     class_status = class_status.merge(
