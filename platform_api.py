@@ -49,6 +49,8 @@ _state_cond = threading.Condition()
 _active_readers = 0
 _active_dir = DEFAULT_DATA_DIR
 _active_upload_dir: Optional[Path] = None
+_csv_cache: dict[tuple[str, int, int], pd.DataFrame] = {}
+_csv_cache_lock = threading.Lock()
 
 
 def _snapshot_active_dir() -> Path:
@@ -61,9 +63,14 @@ def _snapshot_active_dir() -> Path:
 def _release_active_dir() -> None:
     with _state_cond:
         global _active_readers
-        _active_readers -= 1
+        _active_readers = max(0, _active_readers - 1)
         if _active_readers == 0:
             _state_cond.notify_all()
+
+
+def _clear_csv_cache() -> None:
+    with _csv_cache_lock:
+        _csv_cache.clear()
 
 
 def _read_csv(name: str) -> pd.DataFrame:
@@ -73,7 +80,18 @@ def _read_csv(name: str) -> pd.DataFrame:
         if not path.exists():
             raise HTTPException(status_code=503, detail=f"Kết quả {name} chưa có. Hãy chạy pipeline trước.")
         try:
-            return pd.read_csv(path)
+            stat = path.stat()
+            key = (str(path), stat.st_mtime_ns, stat.st_size)
+            with _csv_cache_lock:
+                cached = _csv_cache.get(key)
+            if cached is not None:
+                return cached.copy()
+            frame = pd.read_csv(path)
+            with _csv_cache_lock:
+                _csv_cache[key] = frame
+            return frame.copy()
+        except HTTPException:
+            raise
         except Exception:
             raise HTTPException(status_code=500, detail="Không đọc được dữ liệu kết quả.")
     finally:
@@ -204,6 +222,12 @@ def timetable_summary():
 
 @app.post("/api/analyze")
 def analyze(file: UploadFile = File(...)):
+    """Run the pipeline synchronously for this local prototype.
+
+    The call blocks until processing completes (or the 15-minute timeout). It is
+    safe for serialized local use; a background job/queue would be needed for
+    concurrent production traffic.
+    """
     global _active_dir, _active_upload_dir
     if not file.filename or Path(file.filename).suffix.lower() not in {".csv", ".txt"}:
         raise HTTPException(status_code=400, detail="Tải lên file CSV dữ liệu điểm.")
@@ -251,6 +275,7 @@ def analyze(file: UploadFile = File(...)):
         old_upload_dir = _active_upload_dir
         _active_dir = output_path
         _active_upload_dir = work_dir
+    _clear_csv_cache()
     if old_upload_dir and old_upload_dir != work_dir:
         shutil.rmtree(old_upload_dir, ignore_errors=True)
     return {
